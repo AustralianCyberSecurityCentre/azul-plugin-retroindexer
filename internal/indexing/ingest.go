@@ -30,7 +30,8 @@ type Metadata struct {
 	Synthetic    bool    `json:"synthetic,omitempty"`
 }
 
-func (m Metadata) Format() string {
+// bigGrepLabels formats the metadata fields used by bgindex.
+func (m Metadata) bigGrepLabels() string {
 	out := "stream_label=" + m.StreamLabel + ",stream_source=" + m.StreamSource
 	if m.Synthetic {
 		out += ",synthetic=true"
@@ -44,10 +45,11 @@ func (m Metadata) Format() string {
 	return out
 }
 func validMetadata(m Metadata) error {
-	for _, s := range []string{m.StreamLabel, m.StreamSource} {
-		if s == "" || strings.ContainsAny(s, ",\n\r=") {
-			return fmt.Errorf("invalid metadata component %q", s)
-		}
+	if m.StreamLabel == "" || strings.ContainsAny(m.StreamLabel, ",\n\r=") {
+		return fmt.Errorf("invalid stream label %q", m.StreamLabel)
+	}
+	if m.StreamSource == "" || strings.ContainsAny(m.StreamSource, ",\n\r=") {
+		return fmt.Errorf("invalid stream source %q", m.StreamSource)
 	}
 	if strings.ContainsAny(m.FileFormat, ",\n\r=") {
 		return errors.New("invalid file format")
@@ -83,8 +85,9 @@ func (p *Pipeline) lastAttempt() string {
 	return filepath.Join(p.stateDir(), "last_attempted_dir.state")
 }
 
-// CacheBytes totals all active partitions, including legacy files from an older layout.
-func (p *Pipeline) CacheBytes() (int64, error) {
+// TotalCachedBinaryBytes sums staged binary sizes across all active partitions,
+// including older flat-cache batches. Metadata and temporary files are excluded.
+func (p *Pipeline) TotalCachedBinaryBytes() (int64, error) {
 	var sum int64
 	err := filepath.WalkDir(p.cacheDir(), func(path string, e os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -100,17 +103,19 @@ func (p *Pipeline) CacheBytes() (int64, error) {
 		if err != nil {
 			return err
 		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("cached binary is not a regular file: %s", path)
+		}
 		sum += st.Size()
 		return nil
 	})
 	return sum, err
 }
 
-func cacheBytesIn(dir string) (int64, error) {
+// cachedBinaryBytesInDir sums only SHA-256-named binary files directly in dir.
+// It excludes metadata, temporary files and nested partition directories.
+func cachedBinaryBytesInDir(dir string) (int64, error) {
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
 	if err != nil {
 		return 0, err
 	}
@@ -121,15 +126,17 @@ func cacheBytesIn(dir string) (int64, error) {
 			if err != nil {
 				return 0, err
 			}
+			if !st.Mode().IsRegular() {
+				return 0, fmt.Errorf("cached binary is not a regular file: %s", filepath.Join(dir, e.Name()))
+			}
 			sum += st.Size()
 		}
 	}
 	return sum, nil
 }
 
-// freeSpaceGuard refuses writes when the PVC would dip below the configured
-// reserve. The check is repeated during streaming so a large input cannot
-// exhaust the volume between the first and last write.
+// freeSpaceGuard checks the available staging-volume space before writing and
+// periodically during streaming to preserve the configured free-space reserve.
 type freeSpaceGuard struct {
 	destination io.Writer
 	directory   string
@@ -161,8 +168,9 @@ func (w *freeSpaceGuard) Write(data []byte) (int, error) {
 	return n, err
 }
 
-// AddStream streams directly to a temporary cache file; multi-GiB content is never held in memory.
-// A completed stream is atomically named by its CONTENT hash, matching the original Python ingestor.
+// AddStream stages content using a temporary file and bounded-memory copying.
+// A completed binary is named by the SHA-256 of its bytes. It returns false
+// without error only when the binary is already staged in the active partition.
 func (p *Pipeline) AddStream(r io.Reader, m Metadata) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -170,7 +178,7 @@ func (p *Pipeline) AddStream(r io.Reader, m Metadata) (bool, error) {
 		return false, err
 	}
 	if !p.Config.StreamLabels[m.StreamLabel] {
-		return false, nil
+		return false, fmt.Errorf("indexing is disabled for stream label %q", m.StreamLabel)
 	}
 	if err := os.MkdirAll(p.cacheDir(), 02775); err != nil {
 		return false, err
@@ -182,7 +190,7 @@ func (p *Pipeline) AddStream(r io.Reader, m Metadata) (bool, error) {
 	tmpName := tmp.Name()
 	defer func() {
 		if err := os.Remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
-			bedSet.Logger.Error().Err(err).Msg("failed to remove temporary file")
+			bedSet.Logger.Error().Err(err).Str("path", tmpName).Msg("failed to remove temporary binary")
 		}
 	}()
 	h := sha256.New()
@@ -190,6 +198,9 @@ func (p *Pipeline) AddStream(r io.Reader, m Metadata) (bool, error) {
 	size, copyErr := io.Copy(guarded, io.LimitReader(r, p.Config.MaxBytes+1))
 	closeErr := tmp.Close()
 	if copyErr != nil {
+		if closeErr != nil {
+			bedSet.Logger.Error().Err(closeErr).Str("path", tmpName).Msg("failed to close temporary binary")
+		}
 		return false, copyErr
 	}
 	if closeErr != nil {
@@ -206,17 +217,28 @@ func (p *Pipeline) AddStream(r io.Reader, m Metadata) (bool, error) {
 		return false, err
 	}
 	dest := filepath.Join(activeDir, name)
-	if _, err := os.Stat(dest); err == nil {
-		return false, nil
-	} else if !os.IsNotExist(err) {
-		return false, err
+	if info, err := os.Lstat(dest); err == nil {
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("cached binary is not a regular file: %s", dest)
+		}
+		metaPath := dest + metaSuffix
+		metaInfo, err := os.Lstat(metaPath)
+		if err != nil {
+			return false, fmt.Errorf("check metadata for cached binary %s: %w", dest, err)
+		}
+		if !metaInfo.Mode().IsRegular() {
+			return false, fmt.Errorf("cached metadata is not a regular file: %s", metaPath)
+		}
+		return false, nil // complete binary and metadata pair already staged
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("check cached binary %s: %w", dest, err)
 	}
-	cached, err := cacheBytesIn(activeDir)
+	cached, err := cachedBinaryBytesInDir(activeDir)
 	if err != nil {
 		return false, err
 	}
 	// Rotate the existing batch before admitting a file that would exceed the limit.
-	if cached+size > p.Config.MaxBytes && cached > 0 {
+	if cached > p.Config.MaxBytes-size && cached > 0 {
 		if err := p.rotatePartition(activeDir); err != nil {
 			return false, err
 		}
@@ -231,34 +253,36 @@ func (p *Pipeline) AddStream(r io.Reader, m Metadata) (bool, error) {
 	metaTmp, err := os.CreateTemp(activeDir, ".meta-")
 	if err != nil {
 		if removeErr := os.Remove(dest); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			bedSet.Logger.Error().Err(removeErr).Msg("failed to remove destination file")
+			bedSet.Logger.Error().Err(removeErr).Str("path", dest).Msg("failed to remove binary after metadata staging failure")
 		}
 		return false, err
 	}
 	metaName := metaTmp.Name()
 	defer func() {
 		if err := os.Remove(metaName); err != nil && !errors.Is(err, os.ErrNotExist) {
-			bedSet.Logger.Error().Err(err).Msg("failed to remove temporary metadata file")
+			bedSet.Logger.Error().Err(err).Str("path", metaName).Msg("failed to remove temporary metadata file")
 		}
 	}()
 	if _, err = metaTmp.Write(payload); err == nil {
 		err = metaTmp.Sync()
 	}
-	if e := metaTmp.Close(); err == nil {
-		err = e
+	if closeErr := metaTmp.Close(); err == nil {
+		err = closeErr
+	} else if closeErr != nil {
+		bedSet.Logger.Error().Err(closeErr).Str("path", metaName).Msg("failed to close temporary metadata file")
 	}
 	if err == nil {
 		err = os.Rename(metaName, dest+metaSuffix)
 	}
 	if err != nil {
 		if removeErr := os.Remove(dest); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			bedSet.Logger.Error().Err(removeErr).Msg("failed to remove destination file")
+			bedSet.Logger.Error().Err(removeErr).Str("path", dest).Msg("failed to remove binary after metadata staging failure")
 		}
 		return false, err
 	}
 	// Rotate immediately at the threshold; a subsequent stream is not required.
 	// Metadata has already been atomically written, so the ready batch is complete.
-	if cachedNow, err := cacheBytesIn(activeDir); err != nil {
+	if cachedNow, err := cachedBinaryBytesInDir(activeDir); err != nil {
 		return true, err
 	} else if cachedNow >= p.Config.MaxBytes {
 		if err := p.rotatePartition(activeDir); err != nil {
@@ -289,10 +313,10 @@ func (p *Pipeline) nextReadyDir() (string, error) {
 	return filepath.Join(parent, strconv.Itoa(n+1)), nil
 }
 
-// rotatePartition atomically moves one homogeneous staging directory into the
-// existing dated ready-batch namespace, preserving old index discovery logic.
+// rotatePartition atomically moves one active type/size partition into the
+// dated ready-batch queue for indexing.
 func (p *Pipeline) rotatePartition(activeDir string) error {
-	bytes, err := cacheBytesIn(activeDir)
+	bytes, err := cachedBinaryBytesInDir(activeDir)
 	if err != nil || bytes == 0 {
 		return err
 	}
@@ -316,7 +340,7 @@ func (p *Pipeline) rotateCache() error {
 		return err
 	}
 	// Rotate legacy flat input as a separate batch during an upgrade.
-	if bytes, err := cacheBytesIn(p.cacheDir()); err != nil {
+	if bytes, err := cachedBinaryBytesInDir(p.cacheDir()); err != nil {
 		return err
 	} else if bytes > 0 {
 		if err := p.rotateLegacyCache(); err != nil {
@@ -366,16 +390,16 @@ func (p *Pipeline) rotateLegacyCache() error {
 		}
 		files, readErr := os.ReadDir(staging)
 		if readErr != nil {
-			bedSet.Logger.Error().Err(readErr).Msg("cannot inspect failed legacy staging batch")
+			bedSet.Logger.Error().Err(readErr).Str("path", staging).Msg("cannot inspect failed legacy staging batch")
 			return
 		}
 		for _, file := range files {
 			if err := os.Rename(filepath.Join(staging, file.Name()), filepath.Join(p.cacheDir(), file.Name())); err != nil {
-				bedSet.Logger.Error().Err(err).Msg("cannot restore failed legacy cache batch")
+				bedSet.Logger.Error().Err(err).Str("path", filepath.Join(staging, file.Name())).Msg("cannot restore failed legacy cache batch")
 			}
 		}
 		if err := os.Remove(staging); err != nil {
-			bedSet.Logger.Error().Err(err).Msg("failed to remove legacy staging directory")
+			bedSet.Logger.Error().Err(err).Str("path", staging).Msg("failed to remove legacy staging directory")
 		}
 	}()
 	entries, err := os.ReadDir(p.cacheDir())
@@ -397,7 +421,8 @@ func (p *Pipeline) rotateLegacyCache() error {
 	return nil
 }
 
-// addSingleBatchDummy satisfies BigGrep's two-file minimum within a partition.
+// addSingleBatchDummy provides a synthetic second file for BigGrep's two-file
+// minimum. Its metadata marks it as synthetic so it is excluded from index summaries.
 func (p *Pipeline) addSingleBatchDummy(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -424,14 +449,20 @@ func (p *Pipeline) addSingleBatchDummy(dir string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.WriteFile(dataPath, dummy, 0664); err != nil {
-		return err
-	}
 	meta, err := json.Marshal(Metadata{StreamLabel: "content", StreamSource: "testing", Synthetic: true})
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dataPath+metaSuffix, meta, 0664)
+	if err := os.WriteFile(dataPath, dummy, 0664); err != nil {
+		return fmt.Errorf("write synthetic binary %s: %w", dataPath, err)
+	}
+	if err := os.WriteFile(dataPath+metaSuffix, meta, 0664); err != nil {
+		if removeErr := os.Remove(dataPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			bedSet.Logger.Error().Err(removeErr).Str("path", dataPath).Msg("failed to remove synthetic binary after metadata write failure")
+		}
+		return fmt.Errorf("write synthetic metadata %s: %w", dataPath+metaSuffix, err)
+	}
+	return nil
 }
 
 // Flush stages the current cache as an ordinary size-based index (useful for shutdown/manual tests).
@@ -441,25 +472,26 @@ func (p *Pipeline) Flush() error {
 	return p.rotateCache()
 }
 
-// PeriodicCopy flushes the active cache as an ordinary ready batch.
-// The name is retained for compatibility with existing callers. Unlike the
-// previous snapshot implementation, this does not duplicate binaries on the PVC
-// or leave the same data in the active cache for re-indexing.
-func (p *Pipeline) PeriodicCopy() error {
+// FlushPeriodic moves the active cache into ready batches without copying the
+// binaries. It does nothing when periodic rotation is disabled.
+func (p *Pipeline) FlushPeriodic() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.Config.Periodic <= 0 {
 		return nil
 	}
 	return p.rotateCache()
 }
 
-// MaybePeriodic serialises snapshot creation with incoming content writes.
+// MaybePeriodic rotates the cache when the configured interval has elapsed.
+// The mutex serialises rotation with incoming content writes.
 func (p *Pipeline) MaybePeriodic() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.Config.Periodic <= 0 || time.Since(p.lastPeriodic) < p.Config.Periodic {
 		return nil
 	}
-	if err := p.PeriodicCopy(); err != nil {
+	if err := p.rotateCache(); err != nil {
 		return err
 	}
 	p.lastPeriodic = time.Now()

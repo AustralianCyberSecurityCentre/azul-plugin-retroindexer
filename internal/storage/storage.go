@@ -12,45 +12,62 @@ import (
 
 	"github.com/AustralianCyberSecurityCentre/azul-bedrock/v13/gosrc/store"
 	"github.com/AustralianCyberSecurityCentre/azul-plugin-retroindexer/internal/indexstorage"
+	"github.com/AustralianCyberSecurityCentre/azul-plugin-retroindexer/internal/settings"
 )
 
-// Settings selects S3 or Azure Blob using the same logical bucket/prefix layout.
+// Settings controls publication of completed indexes to object storage.
 type Settings struct {
-	Backend        string
-	Bucket         string // S3 bucket or Azure Blob container
-	Prefix         string
-	Endpoint       string
-	Region         string
-	AccessKey      string
-	SecretKey      string
+	// Backend is "none" (local only), "s3", or "azure".
+	Backend string
+	// Bucket is the S3 bucket or Azure Blob container.
+	Bucket string
+	// Prefix is the shared source/label namespace, defaulting to retrohunt/indices.
+	Prefix string
+	// Endpoint is the S3 server address or Azure Blob account URL.
+	Endpoint string
+	// Region is the S3 region.
+	Region string
+	// AccessKey and SecretKey are optional S3 credentials; IAM is used if both are empty.
+	AccessKey string
+	SecretKey string
+	// AzureAccount and AzureAccessKey configure Azure Blob authentication.
 	AzureAccount   string
 	AzureAccessKey string
-	Secure         bool
-	KeepLocal      bool // Preserve local indexes after upload for debugging only
+	// Secure enables HTTPS for S3.
+	Secure bool
+	// KeepLocal retains successfully uploaded indexes and records upload receipts.
+	KeepLocal bool
 }
 
-func env(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-
-// FromEnv validates cloud configuration without establishing a connection.
+// FromEnv loads and validates cloud settings without establishing a connection.
 func FromEnv() (Settings, error) {
+	return FromSettings(settings.FromEnv())
+}
+
+// FromSettings validates storage configuration from the shared deployment settings.
+func FromSettings(deployment settings.Deployment) (Settings, error) {
 	s := Settings{
-		Backend:        strings.ToLower(env("RETROINDEXER_STORAGE_BACKEND", "none")),
-		Bucket:         os.Getenv("RETROINDEXER_STORAGE_BUCKET"),
-		Prefix:         strings.Trim(os.Getenv("RETROINDEXER_STORAGE_PREFIX"), "/"),
-		Endpoint:       env("RETROINDEXER_STORAGE_ENDPOINT", os.Getenv("RETROINDEXER_S3_ENDPOINT")),
-		Region:         env("RETROINDEXER_S3_REGION", "us-east-1"),
-		AccessKey:      os.Getenv("RETROINDEXER_S3_ACCESS_KEY"),
-		SecretKey:      os.Getenv("RETROINDEXER_S3_SECRET_KEY"),
-		AzureAccount:   os.Getenv("RETROINDEXER_AZURE_ACCOUNT"),
-		AzureAccessKey: os.Getenv("RETROINDEXER_AZURE_ACCESS_KEY"),
-		Secure:         strings.EqualFold(env("RETROINDEXER_S3_SECURE", "true"), "true"),
-		KeepLocal:      strings.EqualFold(env("RETROINDEXER_KEEP_LOCAL_INDEXES", "false"), "true"),
+		Backend:        strings.ToLower(deployment.StorageBackend),
+		Bucket:         deployment.StorageBucket,
+		Prefix:         strings.Trim(deployment.StoragePrefix, "/"),
+		Endpoint:       deployment.StorageEndpoint,
+		Region:         deployment.S3Region,
+		AccessKey:      deployment.S3AccessKey,
+		SecretKey:      deployment.S3SecretKey,
+		AzureAccount:   deployment.AzureAccount,
+		AzureAccessKey: deployment.AzureAccessKey,
 	}
+	if s.Endpoint == "" {
+		s.Endpoint = deployment.S3Endpoint
+	}
+	var err error
+	if s.Secure, err = settings.ParseBool("S3_SECURE", deployment.S3Secure); err != nil {
+		return s, err
+	}
+	if s.KeepLocal, err = settings.ParseBool("KEEP_LOCAL_INDEXES", deployment.KeepLocalIndexes); err != nil {
+		return s, err
+	}
+
 	if s.Backend != "none" && s.Backend != "s3" && s.Backend != "azure" {
 		return s, fmt.Errorf("unsupported storage backend %q (expected none, s3, azure)", s.Backend)
 	}
@@ -60,12 +77,8 @@ func FromEnv() (Settings, error) {
 	if s.Bucket == "" {
 		return s, errors.New("RETROINDEXER_STORAGE_BUCKET is required")
 	}
-	if s.Prefix != "" {
-		for _, component := range strings.Split(s.Prefix, "/") {
-			if component == "" || component == "." || component == ".." || strings.ContainsAny(component, "\\\r\n") {
-				return s, errors.New("RETROINDEXER_STORAGE_PREFIX contains an unsafe path component")
-			}
-		}
+	if _, _, err := ParseLocation(s.Prefix); err != nil {
+		return s, fmt.Errorf("RETROINDEXER_STORAGE_PREFIX: %w", err)
 	}
 	if s.Backend == "azure" {
 		if s.Endpoint == "" {
@@ -82,8 +95,7 @@ func FromEnv() (Settings, error) {
 	return s, nil
 }
 
-// Publisher uses the real Bedrock interface; no parallel Python/Go cloud SDK
-// implementation is needed. Backend selection happens once during startup.
+// Publisher writes immutable indexes through the configured Bedrock FileStorage backend.
 type Publisher struct {
 	backend store.FileStorage
 	prefix  string
@@ -144,8 +156,7 @@ func ParseLocation(prefix string) (string, string, error) {
 
 // UploadFile publishes an immutable, content-addressed index followed by a
 // ready marker. Retrohunt lists only ready markers and verifies SHA-256 on fetch.
-// Retrohunt uses the same published .bgi/.ready protocol via its Python storage shim.
-func (p *Publisher) UploadFile(path, processor string) (string, error) {
+func (p *Publisher) UploadFile(path string) (string, error) {
 	if !strings.HasSuffix(strings.ToLower(path), ".bgi") {
 		return "", fmt.Errorf("not a .bgi index: %s", path)
 	}

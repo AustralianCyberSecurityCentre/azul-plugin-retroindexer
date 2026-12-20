@@ -74,7 +74,7 @@ func TestPublisherUsesRetrohuntProtocol(t *testing.T) {
 	if err := os.WriteFile(index, []byte("example index bytes"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	object, err := publisher.UploadFile(index, "content")
+	object, err := publisher.UploadFile(index)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,8 +90,14 @@ func TestPublisherUsesRetrohuntProtocol(t *testing.T) {
 	if err := manager.Fetch(ids[0], fetched); err != nil {
 		t.Fatal(err)
 	}
-	original, _ := os.ReadFile(index)
-	downloaded, _ := os.ReadFile(fetched)
+	original, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	downloaded, err := os.ReadFile(fetched)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(original, downloaded) {
 		t.Fatal("retrieved bytes differ")
 	}
@@ -124,11 +130,28 @@ func TestPublisherUsesPartitionedPrefix(t *testing.T) {
 	if err := os.WriteFile(metadata, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
-	key, err := publisher.UploadFile(index, "content")
+	key, err := publisher.UploadFile(index)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(key, "retrohunt/indices/elf/lt1m/") {
 		t.Fatalf("unexpected key %s", key)
 	}
+}
+
+func TestStorageRejectsInvalidBooleanAndPrefixAtStartup(t *testing.T) {
+	t.Run("boolean", func(t *testing.T) {
+		t.Setenv("RETROINDEXER_KEEP_LOCAL_INDEXES", "treu")
+		if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "KEEP_LOCAL_INDEXES") {
+			t.Fatalf("expected boolean validation, got %v", err)
+		}
+	})
+	t.Run("prefix", func(t *testing.T) {
+		t.Setenv("RETROINDEXER_STORAGE_BACKEND", "s3")
+		t.Setenv("RETROINDEXER_STORAGE_BUCKET", "indices")
+		t.Setenv("RETROINDEXER_STORAGE_PREFIX", "only-one-component")
+		if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), "STORAGE_PREFIX") {
+			t.Fatalf("expected prefix validation, got %v", err)
+		}
+	})
 }

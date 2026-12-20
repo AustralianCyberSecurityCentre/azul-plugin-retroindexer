@@ -56,7 +56,7 @@ func TestPartitionedIngestFlushAndSummary(t *testing.T) {
 		if err != nil || !added {
 			t.Fatalf("ingest %s: added=%t err=%v", item.group, added, err)
 		}
-		if b, err := cacheBytesIn(filepath.Join(p.cacheDir(), item.group, "lt1m")); err != nil || b != int64(len(item.content)) {
+		if b, err := cachedBinaryBytesInDir(filepath.Join(p.cacheDir(), item.group, "lt1m")); err != nil || b != int64(len(item.content)) {
 			t.Fatalf("cache %s %d %v", item.group, b, err)
 		}
 	}
@@ -103,10 +103,10 @@ func TestSameFileTypeDifferentSizesStaySeparate(t *testing.T) {
 	if _, err := p.AddStream(bytes.NewReader(bytes.Repeat([]byte{42}, 1<<20)), meta); err != nil {
 		t.Fatal(err)
 	}
-	if a, err := cacheBytesIn(filepath.Join(p.cacheDir(), "windows", "lt1m")); err != nil || a != 5 {
+	if a, err := cachedBinaryBytesInDir(filepath.Join(p.cacheDir(), "windows", "lt1m")); err != nil || a != 5 {
 		t.Fatalf("small index partition bytes %d %v", a, err)
 	}
-	if b, err := cacheBytesIn(filepath.Join(p.cacheDir(), "windows", "1m-10m")); err != nil || b != 1<<20 {
+	if b, err := cachedBinaryBytesInDir(filepath.Join(p.cacheDir(), "windows", "1m-10m")); err != nil || b != 1<<20 {
 		t.Fatalf("larger index partition bytes %d %v", b, err)
 	}
 	if err := p.Flush(); err != nil {

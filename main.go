@@ -2,23 +2,25 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
-	"log"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/AustralianCyberSecurityCentre/azul-bedrock/v13/gosrc/plugin"
+	bedSet "github.com/AustralianCyberSecurityCentre/azul-bedrock/v13/gosrc/settings"
 	"github.com/AustralianCyberSecurityCentre/azul-plugin-retroindexer/internal/dispatcher"
 	"github.com/AustralianCyberSecurityCentre/azul-plugin-retroindexer/internal/indexing"
+	"github.com/AustralianCyberSecurityCentre/azul-plugin-retroindexer/internal/settings"
 	"github.com/AustralianCyberSecurityCentre/azul-plugin-retroindexer/internal/storage"
 )
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatal(err)
+		bedSet.Logger.Fatal().Err(err).Msg("Retroindexer failed")
 	}
 }
 
@@ -27,9 +29,18 @@ func run() error {
 	mode := flag.String("mode", "all", "all (Go plugin ingestor + indexer), or index (index existing staging batches)")
 	flush := flag.Bool("flush", false, "rotate current cache into ready batch and exit")
 	flag.Parse()
-	cfg, err := indexing.FromEnv()
+	deployment := settings.FromEnv()
+	cfg, err := indexing.FromSettings(deployment)
 	if err != nil {
 		return err
+	}
+	if !*flush {
+		if *mode != "index" && *mode != "all" {
+			return fmt.Errorf("unsupported mode %q", *mode)
+		}
+		if *mode == "all" && !cfg.StreamLabels["content"] {
+			return fmt.Errorf("RETROINDEXER_STREAM_LABELS must include content in all mode")
+		}
 	}
 	p, err := indexing.New(cfg)
 	if err != nil {
@@ -38,10 +49,7 @@ func run() error {
 	if *flush {
 		return p.Flush()
 	}
-	if *mode != "index" && *mode != "all" {
-		return fmt.Errorf("unsupported mode %q", *mode)
-	}
-	sc, err := storage.FromEnv()
+	sc, err := storage.FromSettings(deployment)
 	if err != nil {
 		return err
 	}
@@ -53,11 +61,14 @@ func run() error {
 		if publisher == nil {
 			return fmt.Errorf("cloud storage disabled")
 		}
-		key, err := publisher.UploadFile(path, cfg.Name)
+		key, err := publisher.UploadFile(path)
 		if err == nil {
-			log.Printf("uploaded index %s => %s", path, key)
+			bedSet.Logger.Info().Str("path", path).Str("object_key", key).Msg("uploaded index")
 		}
 		return err
+	}
+	if publisher == nil {
+		bedSet.Logger.Info().Str("root", cfg.Root).Msg("cloud storage disabled; retaining local indexes")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
@@ -69,14 +80,12 @@ func run() error {
 			n, syncErr := p.SyncUploads(publisher.Target(), upload, sc.KeepLocal)
 			if syncErr != nil {
 				if cfg.Once {
-					return fmt.Errorf("cloud publish: %w", syncErr)
+					return errors.Join(indexErr, fmt.Errorf("cloud publish: %w", syncErr))
 				}
-				log.Printf("cloud publication pending; retaining local .bgi for retry: %v", syncErr)
+				bedSet.Logger.Error().Err(syncErr).Msg("cloud publication or local cleanup failed")
 			} else if n > 0 {
-				log.Printf("published %d indexes to %s (keep local: %t)", n, sc.Backend, sc.KeepLocal)
+				bedSet.Logger.Info().Int("count", n).Str("backend", sc.Backend).Bool("keep_local", sc.KeepLocal).Msg("published indexes")
 			}
-		} else {
-			log.Printf("local-only test mode: .bgi files remain in %s", cfg.Root)
 		}
 		return indexErr
 	}
@@ -85,10 +94,10 @@ func run() error {
 	background := func() {
 		for ctx.Err() == nil {
 			if err := p.MaybePeriodic(); err != nil {
-				log.Printf("periodic staging failed: %v", err)
+				bedSet.Logger.Error().Err(err).Msg("periodic staging failed")
 			}
 			if err := indexTick(); err != nil {
-				log.Printf("indexing error: %v", err)
+				bedSet.Logger.Error().Err(err).Msg("indexing failed")
 			}
 			if cfg.Once {
 				return
@@ -113,9 +122,9 @@ func run() error {
 	// The native runner executes Dispatcher jobs; the background indexer uses the
 	// same Pipeline and PVC directories. Indexing is not a second dispatcher plugin.
 	go background()
-	log.Printf("starting native Go Retrohunt ingest plugin + background BigGrep indexer")
+	bedSet.Logger.Info().Msg("starting Retrohunt ingestor and background BigGrep indexer")
 	reason := plugin.NewPluginRunner(&dispatcher.IngestPlugin{Pipeline: p}).Run()
-	log.Printf("Azul plugin runner exited: %s", reason)
+	bedSet.Logger.Info().Str("reason", reason).Msg("Azul plugin runner exited")
 	stop()
 	return nil
 }

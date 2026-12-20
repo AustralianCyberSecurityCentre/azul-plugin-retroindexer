@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,9 +32,11 @@ func (p *Pipeline) ReadyDirs() ([]string, error) {
 	var dates []string
 	for _, d := range root {
 		if d.IsDir() && len(d.Name()) == 8 {
-			if _, err := time.Parse("20060102", d.Name()); err == nil {
-				dates = append(dates, d.Name())
+			if _, err := time.Parse("20060102", d.Name()); err != nil {
+				bedSet.Logger.Warn().Err(err).Str("path", filepath.Join(p.base(), d.Name())).Msg("ignoring invalid ready-batch date directory")
+				continue
 			}
+			dates = append(dates, d.Name())
 		}
 	}
 	sort.Strings(dates)
@@ -60,14 +61,21 @@ func (p *Pipeline) ReadyDirs() ([]string, error) {
 			return children[i].Name() < children[j].Name()
 		})
 		for _, c := range children {
-			if c.IsDir() {
+			// Hidden staging directories are not complete ready batches.
+			if c.IsDir() && !strings.HasPrefix(c.Name(), ".") {
 				ready = append(ready, filepath.Join(p.base(), date, c.Name()))
 			}
 		}
 	}
 	return ready, nil
 }
-func (p *Pipeline) nextIndexBase() string {
+
+// nextIndexBase returns a timestamp-based path for a new index without
+// the .bgi extension. If an index already exists at that path, a numeric
+// suffix is appended to avoid overwriting it.
+//
+// Example: /indices/content/bgi/20261221T101530.123456789
+func (p *Pipeline) nextIndexBase() (string, error) {
 	base := time.Now().UTC().Format("20060102T150405.000000000")
 	for i := 0; ; i++ {
 		name := base
@@ -75,13 +83,23 @@ func (p *Pipeline) nextIndexBase() string {
 			name += fmt.Sprintf(".%03d", i)
 		}
 		candidate := filepath.Join(p.bgiDir(), name)
-		if _, err := os.Stat(candidate + ".bgi"); os.IsNotExist(err) {
-			return candidate
+		if _, err := os.Lstat(candidate + ".bgi"); errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", fmt.Errorf("check index output path %s: %w", candidate+".bgi", err)
 		}
 	}
 }
 
-// collectInput writes the exact BigGrep line format used by the Python indexer.
+// collectInput writes one line per staged binary in the comma-separated
+// format expected by bgindex. Each line contains the binary's path,
+// metadata fields and file size.
+//
+// Example:
+// /cache/<sha256>,stream_label=content,stream_source=testing,file_size=4096
+//
+// Invalid entries are logged. Unreadable binaries or invalid metadata
+// prevent publication of an incomplete index.
 func collectInput(dir string, w io.Writer) (int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -96,44 +114,79 @@ func collectInput(dir string, w io.Writer) (int, error) {
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 	buf := bufio.NewWriter(w)
 	n := 0
+	indexed := make(map[string]bool, len(names))
 	for _, name := range names {
 		stem := strings.TrimSuffix(name, metaSuffix)
+		metaPath := filepath.Join(dir, name)
 		if !shaName.MatchString(stem) {
+			bedSet.Logger.Warn().Str("path", metaPath).Msg("ignoring metadata with an invalid SHA-256 filename")
 			continue
 		}
 		dataPath := filepath.Join(dir, stem)
-		st, err := os.Stat(dataPath)
-		if err != nil || !st.Mode().IsRegular() {
-			continue
-		}
-		meta, err := os.ReadFile(filepath.Join(dir, name))
+		st, err := os.Lstat(dataPath)
 		if err != nil {
-			return n, err
+			bedSet.Logger.Warn().Err(err).Str("path", dataPath).Str("metadata", metaPath).Msg("cannot stat staged binary")
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return n, fmt.Errorf("stat staged binary %s: %w", dataPath, err)
+		}
+		if !st.Mode().IsRegular() {
+			bedSet.Logger.Warn().Str("path", dataPath).Msg("staged binary is not a regular file")
+			return n, fmt.Errorf("staged binary is not a regular file: %s", dataPath)
+		}
+		metaInfo, err := os.Lstat(metaPath)
+		if err != nil {
+			return n, fmt.Errorf("stat staged metadata %s: %w", metaPath, err)
+		}
+		if !metaInfo.Mode().IsRegular() {
+			return n, fmt.Errorf("staged metadata is not a regular file: %s", metaPath)
+		}
+		meta, err := os.ReadFile(metaPath)
+		if err != nil {
+			return n, fmt.Errorf("read staged metadata %s: %w", metaPath, err)
 		}
 		var m Metadata
 		if err := json.Unmarshal(meta, &m); err != nil {
-			log.Printf("ignoring malformed metadata %s: %v", name, err)
-			continue
+			bedSet.Logger.Warn().Err(err).Str("path", metaPath).Msg("malformed metadata for staged binary")
+			return n, fmt.Errorf("parse staged metadata %s: %w", metaPath, err)
 		}
 		if err := validMetadata(m); err != nil {
-			log.Printf("ignoring metadata %s: %v", name, err)
-			continue
+			bedSet.Logger.Warn().Err(err).Str("path", metaPath).Msg("invalid metadata for staged binary")
+			return n, fmt.Errorf("validate staged metadata %s: %w", metaPath, err)
 		}
-		if _, err := fmt.Fprintf(buf, "%s,%s,file_size=%d\n", dataPath, m.Format(), st.Size()); err != nil {
+		if _, err := fmt.Fprintf(buf, "%s,%s,file_size=%d\n", dataPath, m.bigGrepLabels(), st.Size()); err != nil {
 			return n, err
 		}
+		indexed[stem] = true
 		n++
+	}
+	for _, entry := range entries {
+		if shaName.MatchString(entry.Name()) && !indexed[entry.Name()] {
+			dataPath := filepath.Join(dir, entry.Name())
+			bedSet.Logger.Warn().Str("path", dataPath).Msg("staged binary has no usable metadata")
+			return n, fmt.Errorf("staged binary has no usable metadata: %s", dataPath)
+		}
 	}
 	return n, buf.Flush()
 }
-func (p *Pipeline) failedLastTime(dir string) bool {
+
+// wasLastAttemptedBatch checks whether a prior indexing attempt left its marker.
+func (p *Pipeline) wasLastAttemptedBatch(dir string) (bool, error) {
 	raw, err := os.ReadFile(p.lastAttempt())
-	return err == nil && string(raw) == dir
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read last indexing attempt %s: %w", p.lastAttempt(), err)
+	}
+	return string(raw) == dir, nil
 }
 
-// splitOrQuarantine halves a failed batch once; repeated failures remain on disk.
-func splitOrQuarantine(dir string) error {
-	// Do not delete failed inputs: data loss is unacceptable. Quarantine persistent failures.
+// splitFailedBatch divides a failed batch into two smaller ready batches.
+// It returns errCannotSplit for a single-binary batch or a batch that has
+// already been split. The caller then moves it out of the ready-batch queue.
+func splitFailedBatch(dir string) error {
 	if strings.Contains(filepath.Base(dir), "-split") {
 		return fmt.Errorf("%w: split directory %q failed again", errCannotSplit, dir)
 	}
@@ -163,19 +216,25 @@ func splitOrQuarantine(dir string) error {
 		}
 		for _, file := range []string{stem, stem + metaSuffix} {
 			old := filepath.Join(dir, file)
-			if _, err := os.Stat(old); err == nil {
-				if err := os.Rename(old, filepath.Join(dest, file)); err != nil {
-					return err
+			if _, err := os.Stat(old); err != nil {
+				if errors.Is(err, os.ErrNotExist) && file != stem {
+					bedSet.Logger.Warn().Err(err).Str("path", old).Msg("metadata missing while splitting failed batch")
+					continue
 				}
+				return fmt.Errorf("stat failed batch input %s: %w", old, err)
+			}
+			if err := os.Rename(old, filepath.Join(dest, file)); err != nil {
+				return fmt.Errorf("move failed batch input %s: %w", old, err)
 			}
 		}
 	}
 	return os.Remove(dir)
 }
 
-// quarantineBatch moves a permanently failing batch outside ReadyDirs' date trees.
-// The binary and metadata files remain on the PVC for manual inspection/recovery.
-func (p *Pipeline) quarantineBatch(dir string, reason error) error {
+// moveBatchToQuarantine moves a repeatedly failing batch to state/quarantine,
+// outside the ready-batch queue. The original binary and metadata files remain
+// on the staging volume for operator inspection and manual recovery.
+func (p *Pipeline) moveBatchToQuarantine(dir string, reason error) error {
 	quarantineRoot := filepath.Join(p.stateDir(), "quarantine")
 	if err := os.MkdirAll(quarantineRoot, 02775); err != nil {
 		return err
@@ -208,25 +267,39 @@ func (p *Pipeline) quarantineBatch(dir string, reason error) error {
 	return nil
 }
 
+// recoverFailedBatch splits a failed batch or removes it from the ready queue.
+// Successful recovery produces no index; the next pass processes split batches.
+func (p *Pipeline) recoverFailedBatch(dir string) error {
+	if err := splitFailedBatch(dir); err != nil {
+		if errors.Is(err, errCannotSplit) {
+			if quarantineErr := p.moveBatchToQuarantine(dir, err); quarantineErr != nil {
+				return quarantineErr
+			}
+			return nil // irreducible failures must not block all later batches
+		}
+		return err
+	}
+	bedSet.Logger.Warn().Str("path", dir).Msg("split failed index batch into two ready batches")
+	// Clear the marker when split succeeds: the next directory has not failed.
+	if err := os.Remove(p.lastAttempt()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil // another pass will pick up split directories
+}
+
 // Generate runs bgindex against one ready batch and publishes its output
 // atomically on the local filesystem before removing the source batch.
 func (p *Pipeline) Generate(ctx context.Context, dir string) (string, error) {
-	if p.failedLastTime(dir) && p.Config.SplitOnFailure {
-		if err := splitOrQuarantine(dir); err != nil {
-			if errors.Is(err, errCannotSplit) {
-				if quarantineErr := p.quarantineBatch(dir, err); quarantineErr != nil {
-					return "", quarantineErr
-				}
-				return "", nil // irreducible failures must not block all later batches
-			}
+	if p.Config.SplitOnFailure {
+		attempted, err := p.wasLastAttemptedBatch(dir)
+		if err != nil {
 			return "", err
 		}
-		// Clear the marker when split succeeds: the next directory has not failed.
-		if err := os.Remove(p.lastAttempt()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", err
+		if attempted {
+			return "", p.recoverFailedBatch(dir)
 		}
-		return "", nil // another pass will pick up split directories
 	}
+
 	// A new index can occupy considerable space while its source binaries
 	// remain on the PVC. Avoid repeatedly attempting the build when there is
 	// insufficient working space; this is a temporary condition, not a broken
@@ -250,7 +323,7 @@ func (p *Pipeline) Generate(ctx context.Context, dir string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("check index PVC free space: %w", err)
 		}
-		if available < inputSize+p.Config.MinFreeBytes {
+		if available < p.Config.MinFreeBytes || inputSize > available-p.Config.MinFreeBytes {
 			return "", fmt.Errorf("insufficient free PVC space to build index %s: available %d, estimated workspace %d, reserve %d bytes", dir, available, inputSize, p.Config.MinFreeBytes)
 		}
 	}
@@ -262,28 +335,22 @@ func (p *Pipeline) Generate(ctx context.Context, dir string) (string, error) {
 		return "", err
 	}
 	defer func() {
-		if err := os.Remove(input.Name()); err != nil {
-			bedSet.Logger.Error().Err(err).Msg("failed to remove temporary file")
+		if err := input.Close(); err != nil {
+			bedSet.Logger.Error().Err(err).Str("path", input.Name()).Msg("failed to close temporary index input")
+		}
+		if err := os.Remove(input.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			bedSet.Logger.Error().Err(err).Str("path", input.Name()).Msg("failed to remove temporary index input")
 		}
 	}()
 	count, err := collectInput(dir, input)
 	if err != nil {
-		if closeErr := input.Close(); closeErr != nil {
-			bedSet.Logger.Error().Err(closeErr).Msg("failed to close temporary file")
-		}
 		return "", err
 	}
 	if count == 0 {
-		if closeErr := input.Close(); closeErr != nil {
-			bedSet.Logger.Error().Err(closeErr).Msg("failed to close temporary file")
-		}
 		return "", fmt.Errorf("no valid metadata+binary pairs in %s", dir)
 	}
 
 	if _, err := input.Seek(0, io.SeekStart); err != nil {
-		if closeErr := input.Close(); closeErr != nil {
-			bedSet.Logger.Error().Err(closeErr).Msg("failed to close temporary file")
-		}
 		return "", err
 	}
 
@@ -294,7 +361,10 @@ func (p *Pipeline) Generate(ctx context.Context, dir string) (string, error) {
 		return "", fmt.Errorf("summarize index input: %w", err)
 	}
 
-	indexBase := p.nextIndexBase()
+	indexBase, err := p.nextIndexBase()
+	if err != nil {
+		return "", err
+	}
 
 	// All indexes (including periodic snapshots) must have unique names.
 	// Otherwise a newer periodic build can overwrite an older failed upload.
@@ -304,24 +374,20 @@ func (p *Pipeline) Generate(ctx context.Context, dir string) (string, error) {
 	defer func() {
 		err := os.Remove(hidden + ".bgi")
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			bedSet.Logger.Error().Err(err).Msg("failed to remove temporary index")
+			bedSet.Logger.Error().Err(err).Str("path", hidden+".bgi").Msg("failed to remove temporary index")
 		}
 	}()
 
 	cctx, cancel := context.WithTimeout(ctx, p.Config.Timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cctx, p.Config.Bigindex, "-p", hidden, "-z", "-L")
+	cmd := exec.CommandContext(cctx, p.Config.BGIndexExecutable, "-p", hidden, "-z", "-L")
 	cmd.Stdin = input
 
 	out, err := cmd.CombinedOutput()
 
-	if closeErr := input.Close(); closeErr != nil {
-		bedSet.Logger.Error().Err(closeErr).Msg("failed to close temporary file")
-	}
-
 	if err != nil {
-		return "", fmt.Errorf("bgindex failed (%v): %s", err, string(out))
+		return "", fmt.Errorf("bgindex failed for %s: %w: %s", dir, err, string(out))
 	}
 	final := indexBase + ".bgi"
 	// Prepare the metadata before exposing the completed index. A failed
@@ -338,18 +404,18 @@ func (p *Pipeline) Generate(ctx context.Context, dir string) (string, error) {
 	}
 	defer func() {
 		if err := os.Remove(metaTmp.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			bedSet.Logger.Error().Err(err).Msg("failed to remove temporary metadata")
+			bedSet.Logger.Error().Err(err).Str("path", metaTmp.Name()).Msg("failed to remove temporary metadata")
 		}
 	}()
 	if _, err := metaTmp.Write(metadata); err != nil {
 		if closeErr := metaTmp.Close(); closeErr != nil {
-			bedSet.Logger.Error().Err(closeErr).Msg("failed to close temporary metadata")
+			bedSet.Logger.Error().Err(closeErr).Str("path", metaTmp.Name()).Msg("failed to close temporary metadata")
 		}
 		return "", err
 	}
 	if err := metaTmp.Sync(); err != nil {
 		if closeErr := metaTmp.Close(); closeErr != nil {
-			bedSet.Logger.Error().Err(closeErr).Msg("failed to close temporary metadata")
+			bedSet.Logger.Error().Err(closeErr).Str("path", metaTmp.Name()).Msg("failed to close temporary metadata")
 		}
 		return "", err
 	}
@@ -361,7 +427,9 @@ func (p *Pipeline) Generate(ctx context.Context, dir string) (string, error) {
 	}
 	// Publish the index last: upload discovery only considers .bgi files.
 	if err := os.Rename(hidden+".bgi", final); err != nil {
-		_ = os.Remove(metaPath)
+		if removeErr := os.Remove(metaPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			bedSet.Logger.Error().Err(removeErr).Str("path", metaPath).Msg("failed to remove metadata after index publication failure")
+		}
 		return "", err
 	}
 	// Do not delete originals until successful output exists.

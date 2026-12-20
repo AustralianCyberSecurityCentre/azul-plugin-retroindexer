@@ -14,7 +14,7 @@ import (
 
 func testPipeline(t *testing.T, max int64) *Pipeline {
 	t.Helper()
-	p, err := New(Config{Root: t.TempDir(), Name: "content", StreamLabels: map[string]bool{"content": true}, MaxBytes: max, Timeout: time.Minute, Periodic: time.Hour, Poll: time.Second, Bigindex: "bgindex", SplitOnFailure: true})
+	p, err := New(Config{Root: t.TempDir(), Name: "content", StreamLabels: map[string]bool{"content": true}, MaxBytes: max, Timeout: time.Minute, Periodic: time.Hour, Poll: time.Second, BGIndexExecutable: "bgindex", SplitOnFailure: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,11 +44,11 @@ func TestIngestRotateAndMetadata(t *testing.T) {
 	if err != nil || !bytes.Contains(meta, []byte("stream_source")) {
 		t.Fatalf("metadata: %s %v", meta, err)
 	}
-	if b, _ := p.CacheBytes(); b != 6 {
-		t.Fatalf("unexpected cache bytes %d", b)
+	if b, err := p.TotalCachedBinaryBytes(); err != nil || b != 6 {
+		t.Fatalf("unexpected cache bytes %d: %v", b, err)
 	}
 }
-func TestGenerateUsingFakeBigindex(t *testing.T) {
+func TestGenerateUsingFakeBGIndexExecutable(t *testing.T) {
 	p := testPipeline(t, 1024)
 	m := Metadata{StreamLabel: "content", StreamSource: "testing"}
 	for _, s := range []string{"alpha", "beta"} {
@@ -69,7 +69,7 @@ cat > "${base}.bgi"
 	if err := os.WriteFile(tool, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	p.Config.Bigindex = tool
+	p.Config.BGIndexExecutable = tool
 	n, err := p.IndexReady(context.Background(), nil)
 	if err != nil || n != 1 {
 		t.Fatalf("indexed %d err %v", n, err)
@@ -99,9 +99,9 @@ cat > "${base}.bgi"
 	if !strings.Contains(string(data), "stream_label=content,stream_source=testing") || !strings.Contains(string(data), "file_size=") || !strings.Contains(string(data), "\n") {
 		t.Fatalf("unexpected BigGrep input: %s", data)
 	}
-	ready, _ := p.ReadyDirs()
-	if len(ready) != 0 {
-		t.Fatalf("ready directories were not cleaned: %v", ready)
+	ready, err := p.ReadyDirs()
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("ready directories were not cleaned: %v (%v)", ready, err)
 	}
 }
 func TestFailedBuildRetainsInputs(t *testing.T) {
@@ -112,14 +112,14 @@ func TestFailedBuildRetainsInputs(t *testing.T) {
 	if err := p.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	p.Config.Bigindex = filepath.Join(t.TempDir(), "missing")
+	p.Config.BGIndexExecutable = filepath.Join(t.TempDir(), "missing")
 	_, err := p.IndexReady(context.Background(), nil)
 	if err == nil {
 		t.Fatal("expected failure")
 	}
-	dirs, _ := p.ReadyDirs()
-	if len(dirs) != 1 {
-		t.Fatalf("indexing failure lost files %v", dirs)
+	dirs, err := p.ReadyDirs()
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("indexing failure lost files %v (%v)", dirs, err)
 	}
 }
 func TestPeriodicFlushMovesCacheIntoSearchableBatch(t *testing.T) {
@@ -130,7 +130,7 @@ func TestPeriodicFlushMovesCacheIntoSearchableBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := p.PeriodicCopy(); err != nil {
+	if err := p.FlushPeriodic(); err != nil {
 		t.Fatal(err)
 	}
 	ready, err := p.ReadyDirs()
@@ -140,7 +140,7 @@ func TestPeriodicFlushMovesCacheIntoSearchableBatch(t *testing.T) {
 	if filepath.Base(ready[0]) != "1" {
 		t.Fatalf("periodic batch should be numbered, got %s", ready[0])
 	}
-	if size, err := p.CacheBytes(); err != nil || size != 0 {
+	if size, err := p.TotalCachedBinaryBytes(); err != nil || size != 0 {
 		t.Fatalf("periodic flush left binary duplicates in cache: bytes=%d err=%v", size, err)
 	}
 	entries, err := os.ReadDir(ready[0])
@@ -148,7 +148,7 @@ func TestPeriodicFlushMovesCacheIntoSearchableBatch(t *testing.T) {
 		t.Fatalf("periodic batch should preserve binaries and metadata: %v %v", entries, err)
 	}
 	// An idle subsequent periodic trigger must not create duplicate batches.
-	if err := p.PeriodicCopy(); err != nil {
+	if err := p.FlushPeriodic(); err != nil {
 		t.Fatal(err)
 	}
 	if ready, err := p.ReadyDirs(); err != nil || len(ready) != 1 {
@@ -162,7 +162,7 @@ func TestExactlyAtThresholdRotatesImmediately(t *testing.T) {
 	if err != nil || !added {
 		t.Fatalf("add stream: %t %v", added, err)
 	}
-	if bytes, err := p.CacheBytes(); err != nil || bytes != 0 {
+	if bytes, err := p.TotalCachedBinaryBytes(); err != nil || bytes != 0 {
 		t.Fatalf("cache not rotated at threshold: %d %v", bytes, err)
 	}
 	ready, err := p.ReadyDirs()
@@ -186,7 +186,7 @@ func TestMinimumPVCReserveRejectsIngestion(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "insufficient free PVC space") {
 		t.Fatalf("expected free-space safeguard, got %v", err)
 	}
-	if bytes, err := p.CacheBytes(); err != nil || bytes != 0 {
+	if bytes, err := p.TotalCachedBinaryBytes(); err != nil || bytes != 0 {
 		t.Fatalf("rejected stream reached cache: %d %v", bytes, err)
 	}
 }
@@ -262,16 +262,16 @@ func TestPeriodicSingleFileGetsDummy(t *testing.T) {
 	if !added {
 		t.Fatal("expected stream to be added")
 	}
-	if err := p.PeriodicCopy(); err != nil {
+	if err := p.FlushPeriodic(); err != nil {
 		t.Fatal(err)
 	}
 	dirs, err := p.ReadyDirs()
 	if err != nil || len(dirs) != 1 {
 		t.Fatalf("ready %v %v", dirs, err)
 	}
-	entries, _ := os.ReadDir(dirs[0])
-	if len(entries) != 4 {
-		t.Fatalf("want binary+metadata pairs got %d", len(entries))
+	entries, err := os.ReadDir(dirs[0])
+	if err != nil || len(entries) != 4 {
+		t.Fatalf("want binary+metadata pairs got %d (%v)", len(entries), err)
 	}
 }
 
@@ -296,12 +296,12 @@ func TestPeriodicIndexesUseDistinctNames(t *testing.T) {
 	if err := os.WriteFile(tool, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	p.Config.Bigindex = tool
+	p.Config.BGIndexExecutable = tool
 	for i, data := range []string{"alpha", "bravo"} {
 		if _, err := p.AddStream(strings.NewReader(data), Metadata{StreamLabel: "content", StreamSource: "testing"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := p.PeriodicCopy(); err != nil {
+		if err := p.FlushPeriodic(); err != nil {
 			t.Fatal(err)
 		}
 		if n, err := p.IndexReady(context.Background(), nil); err != nil || n != 1 {

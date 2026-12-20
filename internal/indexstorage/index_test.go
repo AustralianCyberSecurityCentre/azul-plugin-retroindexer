@@ -11,7 +11,9 @@ import (
 	"sync"
 	"testing"
 
+	bedSet "github.com/AustralianCyberSecurityCentre/azul-bedrock/v13/gosrc/settings"
 	"github.com/AustralianCyberSecurityCentre/azul-bedrock/v13/gosrc/store"
+	"github.com/rs/zerolog"
 )
 
 func TestLocalStoreRoundTripAndCacheRepair(t *testing.T) {
@@ -239,5 +241,38 @@ func TestRelativeIndexKey(t *testing.T) {
 				t.Fatalf("relativeIndexKey(%q) = %q, %t; want %q, %t", tc.key, got, ok, tc.want, tc.ok)
 			}
 		})
+	}
+}
+
+func TestListEntriesLogsMalformedPublicationMarkers(t *testing.T) {
+	previous := bedSet.Logger
+	var logs bytes.Buffer
+	bedSet.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { bedSet.Logger = previous })
+	backend, err := store.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := Manager{Storage: backend}
+	id := strings.Repeat("a", 64)
+	data := []byte(id + "\n")
+	for _, key := range []string{
+		"not-a-digest.ready",
+		"unknown-partition/lt1m/" + id + ".ready",
+		"windows/" + id + ".ready",
+		"elf/lt1m/" + id + ".ready",
+	} {
+		if err := backend.Put(defaultSource, defaultLabel, key, ioNopCloser(data), int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := manager.ListEntries(context.Background())
+	if err != nil || len(entries) != 1 || entries[0].ID != id || entries[0].Prefix != "elf/lt1m" {
+		t.Fatalf("expected only the valid marker, got %v (%v)", entries, err)
+	}
+	for _, diagnostic := range []string{"invalid index publication marker", "invalid partition path", "invalid partition"} {
+		if !strings.Contains(logs.String(), diagnostic) {
+			t.Errorf("missing diagnostic %q in %s", diagnostic, logs.String())
+		}
 	}
 }

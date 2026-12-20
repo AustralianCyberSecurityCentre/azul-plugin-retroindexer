@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	bedSet "github.com/AustralianCyberSecurityCentre/azul-bedrock/v13/gosrc/settings"
 )
 
 // IndexSummary describes the exact BigGrep input set. These are conservative
@@ -38,14 +40,16 @@ type SizeBucket struct {
 
 // summarizeInput reads the same comma-separated input that bgindex consumes.
 // Reading the input list, rather than the whole staging directory, prevents
-// skipped/invalid metadata entries from polluting future pruning decisions.
+// unindexed files and synthetic placeholders from affecting search pruning.
 func summarizeInput(inputPath string) (IndexSummary, error) {
 	f, err := os.Open(inputPath)
 	if err != nil {
 		return IndexSummary{}, err
 	}
 	defer func() {
-		_ = f.Close() // Read-only input; no buffered writes to flush.
+		if err := f.Close(); err != nil {
+			bedSet.Logger.Error().Err(err).Str("path", inputPath).Msg("failed to close BigGrep input list")
+		}
 	}()
 	bounds := []int64{0, 1 << 20, 10 << 20, 100 << 20}
 	summary := IndexSummary{SchemaVersion: 2}

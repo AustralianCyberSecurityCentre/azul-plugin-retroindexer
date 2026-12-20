@@ -2,7 +2,6 @@ package dispatcher
 
 import (
 	"context"
-	"fmt"
 	"os"
 
 	"github.com/AustralianCyberSecurityCentre/azul-bedrock/v13/gosrc/events"
@@ -39,11 +38,11 @@ func (p *IngestPlugin) Execute(ctx context.Context, job *plugin.Job, input *plug
 	}
 	src := job.GetSourceEvent()
 	if src.Source.Name == "" {
-		return plugin.NewPluginOptOut("missing source")
+		return plugin.NewPluginError(plugin.ErrorInput, "Missing source", "source event has no source name")
 	}
-	// Restrict to content stream for parity with the standard Retrohunt content index.
+	// This plugin only accepts content jobs; a disabled content label is a configuration error.
 	if !p.Pipeline.Config.StreamLabels["content"] {
-		return plugin.NewPluginOptOut("content indexing disabled")
+		return plugin.NewPluginError(plugin.ErrorException, "Content indexing disabled", "the content stream label must be enabled for the ingestor")
 	}
 	path, pluginErr := job.GetContentPath()
 	if pluginErr != nil {
@@ -55,24 +54,29 @@ func (p *IngestPlugin) Execute(ctx context.Context, job *plugin.Job, input *plug
 	}
 	defer func() {
 		if err := f.Close(); err != nil {
-			input.Logger.Error().Err(err).Msg("Failed to close file.")
+			input.Logger.Error().Err(err).Str("path", path).Msg("failed to close content file")
 		}
 	}()
-	// Prefer the content datastream's identification over the event-wide format.
+	// Partition by the format of the bytes being indexed. For example, a content
+	// stream identified as executable/windows/pe64 belongs to the Windows partition
+	// even if the event-wide file format is unknown. Fall back to the event format
+	// when the content stream has no format of its own.
 	format := src.Entity.FileFormat
 	for _, stream := range src.Entity.Datastreams {
-		if string(stream.Label) == "content" && stream.FileFormat != "" {
+		if stream.Label == events.DataLabelContent && stream.FileFormat != "" {
 			format = stream.FileFormat
 			break
 		}
 	}
 	added, err := p.Pipeline.AddStream(f, indexing.Metadata{StreamLabel: "content", StreamSource: src.Source.Name, FileFormat: format})
 	if err != nil {
-		return plugin.NewPluginError(plugin.ErrorException, "Failed to stage index content", fmt.Sprintf("%v", err))
+		return plugin.NewPluginError(plugin.ErrorException, "Failed to stage index content", err.Error())
 	}
 	if added {
 		input.Logger.Info().Str("source", src.Source.Name).Msg("content staged for BigGrep indexing")
 	}
+	// The content is already staged. The background loop will retry rotation,
+	// so a periodic staging failure should not mark this job as unsuccessful.
 	if err := p.Pipeline.MaybePeriodic(); err != nil {
 		input.Logger.Warn().Err(err).Msg("periodic index staging failed")
 	}

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -119,7 +120,7 @@ func HashFile(path string) (string, int64, error) {
 // Index objects are named by their SHA-256 digest rather than a mutable path.
 // This protects running hunts from a writer replacing an index underneath them.
 //
-// Put retains the original index-only API for legacy index producers.
+// Put publishes an index without a metadata sidecar in the flat namespace.
 func (m Manager) Put(path string) (string, error) {
 	return m.PutWithMetadata(path, "")
 }
@@ -127,8 +128,7 @@ func (m Manager) Put(path string) (string, error) {
 // PutWithMetadata optionally publishes a JSON summary as <sha256>.meta.json.
 // When present, the summary is uploaded after index content and before .ready.
 // A repeated publication can repair a missing summary without uploading the index.
-// Legacy indexes without
-// sidecars remain searchable, and consumers must treat missing metadata as
+// Legacy indexes without sidecars remain searchable; consumers must treat missing metadata as
 // unknown rather than as grounds for excluding an index.
 func (m Manager) PutWithMetadata(path, summaryPath string) (string, error) {
 
@@ -179,7 +179,8 @@ func (m Manager) PutWithMetadata(path, summaryPath string) (string, error) {
 			if err := json.Unmarshal(raw, &fields); err != nil {
 				return "", err
 			}
-			fields["index_sha256"], _ = json.Marshal(id)
+			// id is a validated hexadecimal digest, so quoting it forms a JSON string.
+			fields["index_sha256"] = json.RawMessage(strconv.Quote(id))
 			sidecar, err = json.Marshal(fields)
 			if err != nil {
 				return "", err
@@ -216,6 +217,9 @@ func (m Manager) PutWithMetadata(path, summaryPath string) (string, error) {
 	err = m.Storage.Put(source, label, object, file, size)
 	closeErr := file.Close()
 	if err != nil {
+		if closeErr != nil {
+			bedSet.Logger.Error().Err(closeErr).Str("path", path).Msg("failed to close index after upload failure")
+		}
 		return "", fmt.Errorf("upload index: %w", err)
 	}
 	if closeErr != nil {
@@ -289,11 +293,13 @@ func (m Manager) listAtPrefix(ctx context.Context, filter string) ([]Entry, erro
 		}
 		relative, ok := relativeIndexKey(object.Key, base)
 		if !ok {
+			bedSet.Logger.Warn().Str("key", object.Key).Msg("ignoring index publication marker outside configured namespace")
 			continue
 		}
 		key := strings.TrimSuffix(relative, markerSuffix)
 		id := path.Base(key)
-		if checkID(id) != nil {
+		if err := checkID(id); err != nil {
+			bedSet.Logger.Warn().Err(err).Str("key", object.Key).Msg("ignoring invalid index publication marker")
 			continue
 		}
 		prefix := path.Dir(key)
@@ -302,11 +308,17 @@ func (m Manager) listAtPrefix(ctx context.Context, filter string) ([]Entry, erro
 		} else {
 			pieces := strings.Split(prefix, "/")
 			if len(pieces) != 2 {
+				bedSet.Logger.Warn().Str("key", object.Key).Msg("ignoring index publication marker with invalid partition path")
 				continue
 			}
 			if _, err := partitionPrefix(pieces[0], pieces[1]); err != nil {
+				bedSet.Logger.Warn().Err(err).Str("key", object.Key).Msg("ignoring index publication marker with invalid partition")
 				continue
 			}
+		}
+		if filter != "" && prefix != filter {
+			bedSet.Logger.Warn().Str("key", object.Key).Str("partition", filter).Msg("ignoring index publication marker outside requested partition")
+			continue
 		}
 		result = append(result, Entry{ID: id, Prefix: prefix})
 	}
@@ -359,7 +371,7 @@ func (m Manager) Fetch(id, output string) error {
 	return fmt.Errorf("index %s is not published", id)
 }
 
-// Fetch atomically ensures a verified local index at output. An advisory
+// FetchEntry atomically ensures a verified local index at output. An advisory
 // filesystem lock serializes processes downloading the same index to the same
 // path, preventing redundant network transfers and partially visible files.
 // The lock file must live on a filesystem supporting flock (Linux pods do).
@@ -401,8 +413,17 @@ func (m Manager) FetchEntry(entry Entry, output string) error {
 
 	// Validate the cached copy before making network requests. This costs one
 	// sequential disk scan, but avoids trusting a corrupt or truncated cache.
-	if digest, size, err := HashFile(output); err == nil && size > 0 && digest == id {
+	digest, size, err := HashFile(output)
+	switch {
+	case err == nil && size > 0 && digest == id:
 		return nil
+	case errors.Is(err, os.ErrNotExist):
+		// A cache miss is expected on the first fetch.
+	case err != nil:
+		bedSet.Logger.Warn().Err(err).Str("path", output).Msg("cannot read cached index; downloading a fresh copy")
+	default:
+		bedSet.Logger.Warn().Str("path", output).Str("expected_sha256", id).Str("actual_sha256", digest).
+			Int64("size", size).Msg("cached index is empty or corrupt; downloading a fresh copy")
 	}
 
 	// Reject unpublished objects; a writer may still be uploading their data.
@@ -413,6 +434,9 @@ func (m Manager) FetchEntry(entry Entry, output string) error {
 	markerBytes, readErr := io.ReadAll(io.LimitReader(marker.DataReader, 128))
 	closeErr := marker.DataReader.Close()
 	if readErr != nil {
+		if closeErr != nil {
+			bedSet.Logger.Error().Err(closeErr).Str("index_id", id).Msg("failed to close publication marker")
+		}
 		return readErr
 	}
 	if closeErr != nil {
