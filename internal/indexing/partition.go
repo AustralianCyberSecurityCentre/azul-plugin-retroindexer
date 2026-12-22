@@ -62,10 +62,14 @@ func fileTypeGroup(format string) string {
 	}
 }
 
+// partitionFor determines the partition for the given metadata and byte size,
+// grouping files by file type and size class.
 func partitionFor(m Metadata, bytes int64) Partition {
 	return Partition{FileType: fileTypeGroup(m.FileFormat), SizeClass: sizeClass(bytes)}
 }
 
+// partitionCacheDir returns the cache directory path for the given partition,
+// organised by file type and size class.
 func (p *Pipeline) partitionCacheDir(part Partition) string {
 	return filepath.Join(p.cacheDir(), part.FileType, part.SizeClass)
 }

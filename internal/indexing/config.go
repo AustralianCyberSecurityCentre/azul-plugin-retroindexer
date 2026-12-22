@@ -101,6 +101,9 @@ func FromSettings(s settings.Deployment) (Config, error) {
 	return c, nil
 }
 
+// parseDuration parses an integer setting and converts it to a duration using
+// the specified unit, returning an error if parsing fails or the resulting
+// duration would overflow the supported range.
 func parseDuration(key, value string, unit time.Duration) (time.Duration, error) {
 	count, err := settings.ParseInt(key, value)
 	if err != nil {

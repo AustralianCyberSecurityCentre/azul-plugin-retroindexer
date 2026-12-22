@@ -44,6 +44,9 @@ func (m Metadata) bigGrepLabels() string {
 	}
 	return out
 }
+
+// validMetadata validates metadata fields, ensuring required fields are non-empty
+// and no fields contain characters that would invalidate their format.
 func validMetadata(m Metadata) error {
 	if m.StreamLabel == "" || strings.ContainsAny(m.StreamLabel, ",\n\r=") {
 		return fmt.Errorf("invalid stream label %q", m.StreamLabel)
@@ -144,6 +147,8 @@ type freeSpaceGuard struct {
 	sinceCheck  int64
 }
 
+// availableBytes returns the number of bytes available
+// on the filesystem containing directory.
 func availableBytes(directory string) (int64, error) {
 	var stats syscall.Statfs_t
 	if err := syscall.Statfs(directory, &stats); err != nil {
@@ -152,6 +157,9 @@ func availableBytes(directory string) (int64, error) {
 	return int64(stats.Bavail) * int64(stats.Bsize), nil
 }
 
+// Write writes data to the destination while ensuring the staging filesystem
+// retains the configured minimum free space. Available space is checked before
+// the first write and after every 16 MiB of data written.
 func (w *freeSpaceGuard) Write(data []byte) (int, error) {
 	if w.reserve > 0 && (w.sinceCheck == 0 || w.sinceCheck >= 16*1024*1024) {
 		available, err := availableBytes(w.directory)
@@ -291,6 +299,10 @@ func (p *Pipeline) AddStream(r io.Reader, m Metadata) (bool, error) {
 	}
 	return true, nil
 }
+
+// nextReadyDir returns the path for the next sequentially numbered directory
+// under today's date in the pipeline's base directory. It creates the date
+// directory if needed but does not create the numbered directory itself.
 func (p *Pipeline) nextReadyDir() (string, error) {
 	day := time.Now().Format("20060102")
 	parent := filepath.Join(p.base(), day)

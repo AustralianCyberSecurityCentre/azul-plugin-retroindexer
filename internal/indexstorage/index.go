@@ -51,6 +51,8 @@ type Entry struct {
 	Prefix string
 }
 
+// key returns the entry's ID with the given suffix, prepended by its prefix
+// when one is set.
 func (e Entry) key(suffix string) string {
 	if e.Prefix == "" {
 		return e.ID + suffix
@@ -58,6 +60,8 @@ func (e Entry) key(suffix string) string {
 	return e.Prefix + "/" + e.ID + suffix
 }
 
+// partitionPrefix validates the file type and size class combination and
+// returns their slash-separated partition prefix.
 func partitionPrefix(fileType, sizeClass string) (string, error) {
 	if !validFileTypes[fileType] || !validSizeClasses[sizeClass] ||
 		(fileType == "mixed") != (sizeClass == "mixed") {
@@ -76,6 +80,8 @@ type Manager struct {
 	Label   string
 }
 
+// location returns the manager's source and label, using the defaults
+// for either value if it is empty.
 func (m Manager) location() (string, string) {
 	source, label := m.Source, m.Label
 	if source == "" {
@@ -87,6 +93,8 @@ func (m Manager) location() (string, string) {
 	return source, label
 }
 
+// checkID validates that the index ID consists of exactly 64 lowercase
+// hexadecimal characters, returning an error if it does not.
 func checkID(id string) error {
 	if !validID.MatchString(id) {
 		return fmt.Errorf("invalid index ID %q: expected 64 lowercase hexadecimal characters", id)
@@ -276,6 +284,9 @@ func relativeIndexKey(key, base string) (string, bool) {
 	return key[pos+len(boundary):], true
 }
 
+// listAtPrefix lists published index entries in the manager's configured
+// namespace, optionally restricted to a specific partition. It ignores
+// invalid publication markers and returns entries sorted by prefix and ID.
 func (m Manager) listAtPrefix(ctx context.Context, filter string) ([]Entry, error) {
 	source, label := m.location()
 	base := source + "/" + label + "/"
@@ -374,7 +385,8 @@ func (m Manager) Fetch(id, output string) error {
 // FetchEntry atomically ensures a verified local index at output. An advisory
 // filesystem lock serializes processes downloading the same index to the same
 // path, preventing redundant network transfers and partially visible files.
-// The lock file must live on a filesystem supporting flock (Linux pods do).
+// The destination filesystem must support flock; an error is returned if
+// the lock cannot be acquired.
 func (m Manager) FetchEntry(entry Entry, output string) error {
 	source, label := m.location()
 	id := entry.ID
